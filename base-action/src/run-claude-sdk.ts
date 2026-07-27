@@ -85,9 +85,55 @@ async function createPromptConfig(
 /**
  * Sanitizes SDK output to match CLI sanitization behavior
  */
+export function summarizeSdkProgress(message: SDKMessage): string | null {
+  if (message.type === "system" && message.subtype === "status") {
+    if (message.status === "requesting") {
+      return "API request started";
+    }
+    if (message.status === "compacting") {
+      return "compacting conversation context";
+    }
+    return "API request finished";
+  }
+
+  if (message.type === "system" && message.subtype === "api_retry") {
+    const status = message.error_status
+      ? `HTTP ${message.error_status}`
+      : message.error;
+    return `API retry ${message.attempt}/${message.max_retries} after ${status}; waiting ${message.retry_delay_ms}ms`;
+  }
+
+  if (message.type === "assistant") {
+    const tools = message.message.content
+      .filter((block) => block.type === "tool_use")
+      .map((block) => block.name);
+    const usage = message.message.usage;
+    const toolSummary = tools.length > 0 ? `; tools=${tools.join(",")}` : "";
+    return `model response received; stop=${message.message.stop_reason ?? "unknown"}; input_tokens=${usage.input_tokens}; output_tokens=${usage.output_tokens}${toolSummary}`;
+  }
+
+  if (message.type === "user" && Array.isArray(message.message.content)) {
+    const results = message.message.content.filter(
+      (block) => block.type === "tool_result",
+    );
+    if (results.length > 0) {
+      const errors = results.filter((block) => block.is_error).length;
+      return `tool execution completed; results=${results.length}; errors=${errors}`;
+    }
+  }
+
+  if (message.type === "tool_progress") {
+    return `tool running; name=${message.tool_name}; elapsed=${message.elapsed_time_seconds}s`;
+  }
+
+  return null;
+}
+
+/** Sanitizes SDK output without exposing prompts, responses, or tool arguments. */
 function sanitizeSdkOutput(
   message: SDKMessage,
   showFullOutput: boolean,
+  showProgress: boolean,
 ): string | null {
   if (showFullOutput) {
     return JSON.stringify(message, null, 2);
@@ -125,8 +171,7 @@ function sanitizeSdkOutput(
     );
   }
 
-  // Suppress other message types in non-full-output mode
-  return null;
+  return showProgress ? summarizeSdkProgress(message) : null;
 }
 
 /**
@@ -155,14 +200,39 @@ export async function runClaudeWithSdk(
 
   const messages: SDKMessage[] = [];
   let resultMessage: SDKResultMessage | undefined;
+  const showProgress =
+    !showFullOutput && process.env.CLAUDE_CODE_ACTION_PROGRESS === "1";
+  const startedAt = Date.now();
+  let lastEventAt = startedAt;
+  let lastEvent = "Claude Code initialized";
+  const progressInterval = showProgress
+    ? setInterval(() => {
+        const idleSeconds = Math.round((Date.now() - lastEventAt) / 1000);
+        const elapsedSeconds = Math.round((Date.now() - startedAt) / 1000);
+        console.log(
+          `[claude-progress +${elapsedSeconds}s] no SDK event for ${idleSeconds}s; last=${lastEvent}`,
+        );
+      }, 60_000)
+    : undefined;
 
   try {
     for await (const message of query({ prompt, options: sdkOptions })) {
       messages.push(message);
 
-      const sanitized = sanitizeSdkOutput(message, showFullOutput);
+      const sanitized = sanitizeSdkOutput(
+        message,
+        showFullOutput,
+        showProgress,
+      );
       if (sanitized) {
-        console.log(sanitized);
+        const elapsedSeconds = Math.round((Date.now() - startedAt) / 1000);
+        console.log(
+          showProgress && message.type !== "result"
+            ? `[claude-progress +${elapsedSeconds}s] ${sanitized}`
+            : sanitized,
+        );
+        lastEventAt = Date.now();
+        lastEvent = sanitized;
       }
 
       if (message.type === "result") {
@@ -173,6 +243,10 @@ export async function runClaudeWithSdk(
     console.error("SDK execution error:", error);
     await writeExecutionFile(messages);
     throw new Error(`SDK execution error: ${error}`);
+  } finally {
+    if (progressInterval) {
+      clearInterval(progressInterval);
+    }
   }
 
   const result: ClaudeRunResult = {
