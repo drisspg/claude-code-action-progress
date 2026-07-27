@@ -108,8 +108,11 @@ export function summarizeSdkProgress(message: SDKMessage): string | null {
       .filter((block) => block.type === "tool_use")
       .map((block) => block.name);
     const usage = message.message.usage;
+    const stopSummary = message.message.stop_reason
+      ? `; stop=${message.message.stop_reason}`
+      : "";
     const toolSummary = tools.length > 0 ? `; tools=${tools.join(",")}` : "";
-    return `model response received; stop=${message.message.stop_reason ?? "unknown"}; input_tokens=${usage.input_tokens}; output_tokens=${usage.output_tokens}${toolSummary}`;
+    return `model response received${stopSummary}; input_tokens=${usage.input_tokens}; output_tokens=${usage.output_tokens}${toolSummary}`;
   }
 
   if (message.type === "user" && Array.isArray(message.message.content)) {
